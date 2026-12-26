@@ -8,7 +8,7 @@ For more information on how to test this connector locally as a springboard for 
 This package is work in progress.
 
 - [ ] Automatically publish to DockerHub on release
-- [ ] Add tests
+- [x] Add tests
 
 ## Installation
 You can use the image directly from Docker Hub (TODO) or build it locally.

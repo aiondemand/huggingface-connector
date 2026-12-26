@@ -5,6 +5,11 @@ dependencies = [
     "aiondemand",
     "python-dotenv",
 ]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
 dynamic=["version"]
 
 [build-system]
@@ -19,3 +24,7 @@ allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

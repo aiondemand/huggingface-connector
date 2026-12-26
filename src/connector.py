@@ -55,7 +55,7 @@ def _convert_dataset_to_aiod(dataset: DatasetInfo) -> dict:
         text_break = " [...]"
         description = description[: MAX_TEXT - len(text_break)] + text_break
 
-    # Related Resources?
+    # Keep one dataset with one distribution per Hugging Face config/split file.
     return dict(
         platform=PLATFORM_NAME,
         platform_resource_identifier=dataset._id,  # See REST API #385, #392
@@ -66,8 +66,21 @@ def _convert_dataset_to_aiod(dataset: DatasetInfo) -> dict:
         license=ds_license,
         distribution=distributions,
         is_accessible_for_free=not dataset.private,
-        keyword=dataset.tags,
+        keyword=_unique_keywords(getattr(dataset, "tags", None)),
     )
+
+
+def _unique_keywords(tags: list[str] | None) -> list[str]:
+    if not tags:
+        return []
+    unique_tags = []
+    seen = set()
+    for tag in tags:
+        if not tag or tag in seen:
+            continue
+        seen.add(tag)
+        unique_tags.append(tag)
+    return unique_tags
 
 
 def _get_distribution_data(dataset: DatasetInfo) -> list[dict]:
@@ -85,16 +98,35 @@ def _get_distribution_data(dataset: DatasetInfo) -> list[dict]:
             msg = response.json()
         logger.warning(f"Unable to retrieve parquet info for dataset '{dataset.id}': '{msg}'")
         return []
-    return [
-        dict(
-            name=pq_file["filename"],
-            description=f"{pq_file['dataset']}. Config: {pq_file['config']}. Split: "
-                        f"{pq_file['split']}",
-            content_url=pq_file["url"],
-            content_size_kb=math.ceil(pq_file["size"] / 1000),
+    try:
+        parquet_files = response.json().get("parquet_files") or []
+    except JSONDecodeError:
+        logger.warning(f"Unable to parse parquet info for dataset '{dataset.id}'.")
+        return []
+
+    distributions = []
+    for pq_file in parquet_files:
+        distribution = _distribution_from_parquet_file(dataset.id, pq_file)
+        if distribution:
+            distributions.append(distribution)
+    return distributions
+
+
+def _distribution_from_parquet_file(dataset_id: str, pq_file: dict) -> dict | None:
+    required_fields = ("filename", "url", "size", "config", "split")
+    missing = [field for field in required_fields if pq_file.get(field) in (None, "")]
+    if missing:
+        logger.warning(
+            f"Skipping incomplete parquet file for dataset '{dataset_id}': missing {missing}."
         )
-        for pq_file in response.json()["parquet_files"]
-    ]
+        return None
+    dataset_name = pq_file.get("dataset") or dataset_id
+    return dict(
+        name=pq_file["filename"],
+        description=f"{dataset_name}. Config: {pq_file['config']}. Split: {pq_file['split']}",
+        content_url=pq_file["url"],
+        content_size_kb=math.ceil(pq_file["size"] / 1000),
+    )
 
 
 def delete_removed_assets() -> None:
