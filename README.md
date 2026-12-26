@@ -39,6 +39,9 @@ Some example invocations that use the `script/run.sh` script:
  - `script/run.sh local --mode id --value omarkamali/wikipedia-monthly --app-log-level debug` syncs one specific hugging face dataset, and produces debug logs for the connector only.
  - `script/run.sh test --mode since --value 2025-09-30T00:00 --root-log-level debug` syncs all datasets modified after 2025-09-30T00:00 (in reverse chronological order).
  - `script/run.sh prod --mode all --root-log-level info` indexes all datasets on Hugging Face, producing info logs for the connector and all its dependencies (this is the default).
+ - `script/run.sh prod --mode retry` retries datasets listed in `failed_datasets.txt` after a previous run.
+
+Failed dataset IDs are written to `failed_datasets.txt`. If at least 20 datasets have been processed and half or more fail, the connector stops so a widespread outage is not treated as a normal partial failure.
 
 ## Development
 You can test the connector when running the [metadata catalogue](https://github.com/aiondemand/aiod-rest-api) locally.

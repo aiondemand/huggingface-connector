@@ -1,3 +1,5 @@
 .idea/
 .venv/
 secret.toml
+failed_datasets.txt
+.pytest_cache/
