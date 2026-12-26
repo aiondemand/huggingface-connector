@@ -23,6 +23,7 @@ class Modes(StrEnum):
     ALL = auto()
     SINCE = auto()
     ID = auto()
+    RETRY = auto()
     # DELETE = auto()
 
 
@@ -34,6 +35,53 @@ PLATFORM_NAME = "huggingface"
 HUGGING_FACE_API_KEY = None
 STOP_ON_UNEXPECTED_ERROR = False
 PER_DATASET_DELAY = None
+FAILED_DATASETS_FILE = Path("failed_datasets.txt")
+FAILURE_RATE_THRESHOLD = 0.5
+MIN_DATASETS_FOR_FAILURE_CHECK = 20
+
+
+class SyncStats:
+    def __init__(
+        self,
+        failed_datasets_file: Path = FAILED_DATASETS_FILE,
+        failure_rate_threshold: float = FAILURE_RATE_THRESHOLD,
+        min_datasets_for_failure_check: int = MIN_DATASETS_FOR_FAILURE_CHECK,
+    ):
+        self.failed_datasets_file = failed_datasets_file
+        self.failure_rate_threshold = failure_rate_threshold
+        self.min_datasets_for_failure_check = min_datasets_for_failure_check
+        self.processed = 0
+        self.failed_ids: list[str] = []
+
+    def record(self, dataset_id: str, status_code: int) -> None:
+        self.processed += 1
+        if status_code != HTTPStatus.OK:
+            if dataset_id not in self.failed_ids:
+                self.failed_ids.append(dataset_id)
+            logger.warning(f"Recording failed dataset '{dataset_id}' with status {status_code}.")
+        self.write_failed_datasets()
+        self.stop_if_failure_rate_too_high()
+
+    def write_failed_datasets(self) -> None:
+        self.failed_datasets_file.write_text(
+            "".join(f"{dataset_id}\n" for dataset_id in self.failed_ids)
+        )
+
+    def stop_if_failure_rate_too_high(self) -> None:
+        if self.processed < self.min_datasets_for_failure_check:
+            return
+        failure_rate = len(self.failed_ids) / self.processed
+        if failure_rate >= self.failure_rate_threshold:
+            raise RuntimeError(
+                f"Stopping because {len(self.failed_ids)} of {self.processed} datasets failed "
+                f"({failure_rate:.0%}), which meets the {self.failure_rate_threshold:.0%} threshold."
+            )
+
+
+def read_failed_datasets(path: Path) -> list[str]:
+    if not path.exists():
+        raise FileNotFoundError(f"Failed dataset file not found: {path}")
+    return [line.strip() for line in path.read_text().splitlines() if line.strip()]
 
 
 def _convert_dataset_to_aiod(dataset: DatasetInfo) -> dict:
@@ -71,11 +119,15 @@ def _convert_dataset_to_aiod(dataset: DatasetInfo) -> dict:
 
 
 def _get_distribution_data(dataset: DatasetInfo) -> list[dict]:
-    response = requests.get(
-        HUGGING_FACE_PARQUET_URL,
-        params={"dataset": dataset.id},
-        timeout=REQUEST_TIMEOUT
-    )
+    try:
+        response = requests.get(
+            HUGGING_FACE_PARQUET_URL,
+            params={"dataset": dataset.id},
+            timeout=REQUEST_TIMEOUT
+        )
+    except requests.RequestException as e:
+        logger.warning(f"Unable to retrieve parquet info for dataset '{dataset.id}': '{e}'")
+        return []
     if not response.ok:
         try:
             msg = response.json()["error"]
@@ -176,8 +228,9 @@ def parse_args():
         type=str,
         help=(
             "For mode 'ID' this must be a Hugging Face identifier. "
-            "For mode 'SINCE' this must be a valid timestamp in ISO-8601 format,"
-            "assuming an UTC timezone. Cannot be set with mode 'ALL'."
+            "For mode 'SINCE' this must be a valid timestamp in ISO-8601 format, "
+            "assuming an UTC timezone. For mode 'RETRY' this is an optional path to "
+            "the failed dataset file. Cannot be set with mode 'ALL'."
         )
     )
     log_levels = [level.lower() for level in logging.getLevelNamesMapping()]
@@ -203,6 +256,7 @@ def parse_args():
 
 def configure_connector():
     global BATCH_SIZE, PLATFORM_NAME, HUGGING_FACE_API_KEY, STOP_ON_UNEXPECTED_ERROR, PER_DATASET_DELAY
+    global FAILED_DATASETS_FILE, FAILURE_RATE_THRESHOLD, MIN_DATASETS_FOR_FAILURE_CHECK
 
     dot_file = Path("~/.aiod/huggingface/.env").expanduser()
     if dot_file.exists() and load_dotenv(dot_file):
@@ -216,6 +270,11 @@ def configure_connector():
     HUGGING_FACE_API_KEY = key if (key := os.getenv("AIOD_HF_API_KEY")) else None
     PER_DATASET_DELAY = float(delay) if (delay := os.getenv("PER_DATASET_DELAY")) else None
     STOP_ON_UNEXPECTED_ERROR = os.getenv("STOP_ON_UNEXPECTED_ERROR", STOP_ON_UNEXPECTED_ERROR)
+    FAILED_DATASETS_FILE = Path(os.getenv("FAILED_DATASETS_FILE", str(FAILED_DATASETS_FILE)))
+    FAILURE_RATE_THRESHOLD = float(os.getenv("FAILURE_RATE_THRESHOLD", FAILURE_RATE_THRESHOLD))
+    MIN_DATASETS_FOR_FAILURE_CHECK = int(
+        os.getenv("MIN_DATASETS_FOR_FAILURE_CHECK", MIN_DATASETS_FOR_FAILURE_CHECK)
+    )
 
     token = os.getenv("CLIENT_SECRET")
     assert token, "CLIENT_SECRET environment variable not set"
@@ -225,6 +284,8 @@ def configure_connector():
     logger.info(f"{'hugging face hub version:':25} {huggingface_hub.__version__}")
     logger.info(f"{'STOP_ON_UNEXPECTED_ERROR:':25} {STOP_ON_UNEXPECTED_ERROR}")
     logger.info(f"{'PER_DATASET_DELAY:':25} {PER_DATASET_DELAY}")
+    logger.info(f"{'FAILED_DATASETS_FILE:':25} {FAILED_DATASETS_FILE}")
+    logger.info(f"{'FAILURE_RATE_THRESHOLD:':25} {FAILURE_RATE_THRESHOLD}")
     logger.info(f"{'AI-on-Demand API server:':25} {aiod.config.api_server}")
     logger.info(f"{'Platform Name:':25} {PLATFORM_NAME}")
     if HUGGING_FACE_API_KEY:
@@ -256,25 +317,50 @@ def main():
     logger.setLevel(args.app_log_level.upper())
     configure_connector()
 
+    stats = SyncStats(
+        failed_datasets_file=Path(args.value) if args.mode == Modes.RETRY and args.value else FAILED_DATASETS_FILE
+    )
+
+    def sync_dataset(dataset: DatasetInfo) -> None:
+        status_code = upsert_dataset(dataset)
+        stats.record(dataset.id, status_code)
+        if PER_DATASET_DELAY:
+            time.sleep(PER_DATASET_DELAY)
+
     match (args.mode, args.value):
         case Modes.ID, id_:
             dataset = dataset_info(id_)
-            upsert_dataset(dataset)
+            sync_dataset(dataset)
         case Modes.SINCE, timestamp:
             parsed_time = datetime.fromisoformat(timestamp).replace(tzinfo=dt.UTC)
             for dataset in list_datasets(full=True, sort="last_modified", direction=-1, token=HUGGING_FACE_API_KEY):
                 if dataset.last_modified < parsed_time:
                     break
-                upsert_dataset(dataset)
-                if PER_DATASET_DELAY:
-                    time.sleep(PER_DATASET_DELAY)
+                sync_dataset(dataset)
         case Modes.ALL, None:
             for dataset in list_datasets(full=True, token=HUGGING_FACE_API_KEY):
-                upsert_dataset(dataset)
-                if PER_DATASET_DELAY:
-                    time.sleep(PER_DATASET_DELAY)
+                sync_dataset(dataset)
+        case Modes.RETRY, _:
+            failed_ids = read_failed_datasets(stats.failed_datasets_file)
+            logger.info(f"Retrying {len(failed_ids)} previously failed datasets.")
+            for dataset_id in failed_ids:
+                try:
+                    sync_dataset(dataset_info(dataset_id))
+                except Exception as e:
+                    logger.exception(
+                        msg=f"Exception encountered when retrying dataset {dataset_id}.",
+                        exc_info=e,
+                    )
+                    stats.record(dataset_id, -1)
         case _:
             raise NotImplemented(f"Unexpected arguments: {args}")
+
+    if stats.failed_ids:
+        logger.warning(
+            f"{len(stats.failed_ids)} datasets failed. Re-run with --mode retry to index them again."
+        )
+    elif stats.failed_datasets_file.exists():
+        stats.failed_datasets_file.unlink()
 
 
 if __name__ == '__main__':
